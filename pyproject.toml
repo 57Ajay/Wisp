@@ -1,0 +1,24 @@
+[project]
+name = "moe"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=2.8.0",
+    "numpy",
+    "pyarrow>=27.0.0",
+    "safetensors",
+    "tokenizers",
+    "torch>=2.9,<3",
+    "transformers",
+]
+
+[tool.uv]
+cache-dir = ".cache/uv"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

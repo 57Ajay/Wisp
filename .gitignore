@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.cache/
+data/
+tokenizer/
+checkpoints/
+exports/
+.env*
+*.pt
+*.safetensors
