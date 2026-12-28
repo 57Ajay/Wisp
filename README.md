@@ -2,35 +2,43 @@
 
 An English educational language model trained from random weights on one NVIDIA RTX PRO 6000 Blackwell. Wisp has **1,484,948,480 unique parameters** and uses **427,983,872 per token**, counting the tied language-model head.
 
-**Pretraining in progress.** This repository contains the architecture, data recipe, training loop, local recovery, BF16 export and tests. No pretrained weights or chat model are available here yet.
+**Pretraining is in progress.** The latest fully evaluated checkpoint reached **3.277 billion training tokens**. This repository contains the reference training code, local recovery, BF16 export and tests. Weights and a chat model are not available yet.
 
 ## Training results
 
-Mean next-token cross-entropy in nats on a fixed sample of 196,608 held-out targets, with 64 rows per source. The metric excludes the router penalty. Lower is better.
+All three checkpoints were evaluated on the same 3,001,344 held-out tokens, split equally across FineWeb-Edu, Cosmopedia and FineMath. Loss is mean next-token cross-entropy in nats, excluding the router penalty. Lower is better for both metrics.
 
-| Update | Training targets | Validation loss |
-|---:|---:|---:|
-| 0 | 0 | 10.6101 |
-| 494 | 32,374,784 | 5.0705 |
-| 1,400 | 91,750,400 | 3.6754 |
-| 2,285 | 149,749,760 | 3.3302 |
-| 3,170 | 207,749,120 | 3.1593 |
-| 4,055 | 265,748,480 | 3.0376 |
+| Update | Training tokens | Validation loss | Perplexity |
+|---:|---:|---:|---:|
+| 6,000 | 393,216,000 | 2.9245 | 18.63 |
+| 14,500 | 950,272,000 | 2.6647 | 14.36 |
+| 50,000 | 3,276,800,000 | 2.4474 | 11.56 |
 
-These are interim measurements on a short validation slice. Early generations repeat phrases, make factual errors and fail elementary Python prompts. Instruction following and coding accuracy remain unevaluated on standard benchmarks.
+On [100 short Python completion prompts](python_eval.py), exact syntax-tree matches rose from 4 at update 14,500 to 15 at update 50,000. The prompts cover 20 tasks with five variable names each. We did not execute the completions. Wisp still repeats text and makes factual, arithmetic and coding errors.
 
 ## Architecture and training
 
 - Mixtral decoder with 16 layers, width 1,024, 16 query heads, 4 KV heads and a 1,024-token context. RoPE, RMSNorm and tied embeddings.
 - Eight SwiGLU experts per layer, width 3,584. Each token selects two experts per layer. All eight retain weights and optimizer states.
 - Custom 32,768-entry byte-level BPE. Append EOS between documents. Each 1,025-ID row supplies 1,024 inputs and one-position-shifted labels.
-- By token count, 65% FineWeb-Edu deduplicated and 25% Cosmopedia v2 from [SmolLM Corpus](https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus), plus 10% [FineMath 4+](https://huggingface.co/datasets/HuggingFaceTB/finemath). Includes synthetic text. See prepare.py for revisions, filters, deduplication and hash-based holdout. Respect upstream licenses and content rights.
-- BF16 autocast, FP32 parameters and AdamW state, SDPA and eager experts. Four microbatches of 16 sequences give 65,536 targets per update. Per-layer router balancing coefficient 0.1. Clip gradient norm at 1.0.
-- Seed 5718. Warm up to 0.0003 over 500 updates. The 25,000-update schedule reserves its last 15% for cosine decay. The first training window targets 6,000 updates (393,216,000 predictions).
+- The initial mix by token count was 65% FineWeb-Edu deduplicated and 25% Cosmopedia v2 from [SmolLM Corpus](https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus), plus 10% [FineMath 4+](https://huggingface.co/datasets/HuggingFaceTB/finemath). Includes synthetic text. See `prepare.py` for revisions, filters, deduplication and hash-based holdout. Respect upstream licenses and content rights.
+- BF16 autocast, FP32 parameters and AdamW state, SDPA and top-2 routing. Four microbatches of 16 sequences give 65,536 targets per update. Per-layer router balancing coefficient 0.1. Clip gradient norm at 1.0.
+- Seed 5718. The learning rate warms up to 0.0003 over 500 updates. It stays there until cosine decay reduces it to 0.00003 over the final 15% of the schedule.
+
+After update 6,000, Python replaced part of FineWeb-Edu. Its share was 20% for 250 updates, 5% through update 14,500 and 1.75% through update 50,000. At update 14,500 we extended the schedule from 25,000 to 76,294 updates while preserving the learning rate and optimizer state. The public data preparation script builds the initial three-source mix. The later Python training sets and model weights are outside this repository.
+
+## How the training loop works
+
+1. **Predict the next token.** [train.py](train.py) splits each row into overlapping inputs and targets. For example, `[11, 25, 48, 17]` gives inputs `[11, 25, 48]` and targets `[25, 48, 17]`. We call the decoder and tied output head directly, then add the per-layer router penalty once.
+2. **Route each token twice.** The default uses Mixtral's eager experts. With `--fast`, [fast.py](fast.py) groups the 32,768 assignments in a 16 × 1,024 microbatch by expert, runs each group, then adds the weighted outputs back at the original token positions. If two experts return 4 and 12 with weights 0.625 and 0.375, the result is 7. The sorting changes where the work happens while preserving the router's choices.
+3. **Compute the expert activation.** Each expert projects a 1,024-wide vector into two 3,584-wide vectors. [swiglu.py](swiglu.py) computes `SiLU(gate) * up` in one Triton kernel on CUDA BF16. Its backward kernel recomputes the sigmoid from the saved projections. The CPU path uses PyTorch. The fast path also uses PyTorch RMSNorm in the decoder layers.
+4. **Update and resume.** Each of four equal microbatches contributes a quarter of the gradient. The loop clips once, steps AdamW and clears gradients. [checkpoint.py](checkpoint.py) saves the model, optimizer, schedule, random states and next data position. The loader checks the source revision, training settings and consumed data prefix.
 
 ## Hardware, time and estimated cost
 
-The 96 GB GPU pilot peaked at 62.21 GiB reserved. Through step 4,055 the production run sustained about 32,700 targets/s including checkpoint pauses. That is about 2.26 hours of training. At the [Iowa G4 Flex-start reference rate](https://cloud.google.com/products/compute/pricing/accelerator-optimized) of $2.25/hour, estimated compute is **$5.08 through that step** or **$7.52 for the first window** at the same speed. Estimates exclude preparation, pilots, final verification, storage, network and taxes. Actual invoiced costs are unconfirmed.
+On one 96 GB RTX PRO 6000 Blackwell, sustained throughput rose from about 32,300 tokens/s during updates 6,251–14,500 to **59,010 tokens/s** during updates 14,501–50,000, including validation and checkpoint pauses. Peak reserved GPU memory in the latter window was 54.35 GiB.
+
+The training runs leading to update 50,000 took about **19.1 GPU-hours**. At an illustrative [G4 Flex-start](https://cloud.google.com/products/compute/pricing/accelerator-optimized) rate of $2.25/hour, that works out to **about $43**. This estimate excludes setup, pilots, the separate control run, final verification, storage, network and taxes. Actual invoiced costs are unconfirmed.
 
 ## Run locally
 
@@ -40,17 +48,23 @@ Use Linux, Python 3.12 and uv. The lockfile uses CUDA 13 PyTorch. The tiny demo 
 uv sync --locked --python 3.12
 uv run --locked python -m unittest -v
 uv run --locked train.py --tiny --steps 12
+uv run --locked train.py --tiny --fast --steps 12
 ```
 
-For a full-size experiment, start in a clean checkout with a compatible GPU and substantial disk space. Data preparation downloads source text. Train the tokenizer once and preserve its files. One shard covers 250 updates.
+For a full-size experiment, start in a clean checkout with a BF16-capable NVIDIA GPU and substantial disk space. Data preparation downloads source text. Train the tokenizer once and preserve its files. One shard covers 250 updates.
 
 ```sh
 uv run --locked prepare.py --tokenizer
 uv run --locked prepare.py --shards 1
-uv run --locked train.py --steps 2
-uv run --locked train.py --resume --steps 4
+uv run --locked train.py --fast --planned 76294 --steps 2
+uv run --locked train.py --fast --planned 76294 --resume --steps 4 --full-validation
 uv run --locked export.py --checkpoint checkpoints/wisp/step-000000004 --output exports/wisp
 uv run --locked export.py --check exports/wisp
+uv run --locked python_eval.py exports/wisp --device cuda
 ```
 
-The local reference loop saves at the requested absolute endpoint. Each full restart takes about 17.82 GB. Keep the same source revision and environment, load only trusted snapshots and arrange independent backups before long runs. Production uses additional remote checkpointing and shutdown safeguards. The public wrapper has been tested on CPU with the tiny model. Its full GPU path still needs a separate end-to-end run.
+This example runs four updates total. `--steps` sets the absolute stop point. `--planned` sets the learning-rate horizon and defaults to 25,000. Keep `--planned` and `--fast` consistent across restarts. Omit `--fast` in both commands to try the eager path.
+
+By default, validation uses 64 rows per source. `--full-validation` uses the full held-out set from the results table. The Python evaluator greedily generates up to 14 tokens per prompt and compares the first line to a reference expression. Equivalent expressions with different syntax can score differently. The reported scores used training checkpoints. Rounding weights for BF16 export can change individual completions.
+
+The local loop saves at the requested endpoint. Each full restart takes about 17.82 GB. Preserve the source revision and environment, load only trusted snapshots and arrange independent backups before long runs. Production uses additional remote checkpointing and shutdown safeguards. The tiny CPU tests cover both routing paths. The public wrapper still needs a separate full GPU run.

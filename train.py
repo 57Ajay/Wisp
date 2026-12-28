@@ -27,7 +27,8 @@ def learning_rate(step, total, peak=3e-4):
     """One-based update number. The final update uses 10% of peak."""
     if not 1 <= step <= total:
         raise ValueError("Update falls outside the planned schedule")
-    warmup = max(1, math.ceil(0.02 * total))
+    # The longer production schedule retained the original 500 warmup updates.
+    warmup = min(500, math.ceil(0.02 * total))
     decay = max(1, math.ceil(0.15 * total))
     if step <= warmup:
         return peak * step / warmup
@@ -62,9 +63,10 @@ def layer_balance(router_logits, top_k):
 
 def forward_loss(model, batch):
     inputs, targets = split_targets(batch)
-    # Without labels HF does not shift or add its pooled auxiliary loss.
-    out = model(inputs)
-    ce = F.cross_entropy(out.logits.flatten(0, 1), targets.reshape(-1))
+    # Calling the decoder directly skips the LM wrapper's unused pooled router loss.
+    out = model.model(inputs, output_router_logits=True)
+    logits = model.lm_head(out.last_hidden_state)
+    ce = F.cross_entropy(logits.flatten(0, 1), targets.reshape(-1))
     aux, shares = layer_balance(out.router_logits, model.config.num_experts_per_tok)
     if not aux.requires_grad:
         raise ValueError("Differentiable load balancing loss is required")
@@ -114,12 +116,12 @@ def tiny_batch():
     return (start + torch.arange(17)) % 8 + 8
 
 
-def tiny(steps, *, seed=57, planned=12, save=None, resume=None, verbose=False):
+def tiny(steps, *, seed=57, planned=12, save=None, resume=None, verbose=False, fast=False):
     torch.set_num_threads(1)
     seed_all(seed)
-    model = build_model(tiny=True)
+    model = build_model(tiny=True, fast=fast)
     opt = optimizer_for(model)
-    run = {"seed": seed, "planned": planned, "peak": 0.01, "microbatch": 2,
+    run = {"seed": seed, "planned": planned, "fast": fast, "peak": 0.01, "microbatch": 2,
            "batch_size": 4, "context": 16, "tokenizer": "synthetic", "data": "cycle8-v1"}
     start = 0
     if resume:
@@ -139,7 +141,7 @@ def tiny(steps, *, seed=57, planned=12, save=None, resume=None, verbose=False):
         from checkpoint import save_local
         if not history:
             raise ValueError("No new updates to save")
-        path = save_local(save, model, opt, run, steps)
+        save_local(save, model, opt, run, steps)
     return model, opt, history
 
 
@@ -227,7 +229,6 @@ def train_step(model, opt, run, rows, step):
     return result
 
 
-
 def validation(model, valid, microbatch, limit=None):
     losses = {}
     counts = {}
@@ -244,19 +245,26 @@ def validation(model, valid, microbatch, limit=None):
     return dict(ce=ce, perplexity=math.exp(ce), by_source=losses, targets=tokens)
 
 
-
 def main():
     from checkpoint import restore, save_local
     parser = argparse.ArgumentParser(description="Wisp local reference trainer")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--steps", type=int, required=True, help="Absolute stop update")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--fast", action="store_true",
+                        help="Group expert inputs, use native RMSNorm and fuse CUDA BF16 SwiGLU")
+    parser.add_argument("--planned", type=int, help="Fixed LR schedule length (default 25000)")
+    parser.add_argument("--full-validation", action="store_true",
+                        help="Evaluate every held-out row at the endpoint instead of 64 per source")
     args = parser.parse_args()
     if args.tiny:
-        if args.resume or not 1 <= args.steps <= 12:
-            parser.error("Use 1 to 12 tiny steps without --resume")
-        tiny(args.steps, verbose=True)
+        if args.resume or args.full_validation or args.planned is not None or not 1 <= args.steps <= 12:
+            parser.error("Use --tiny --steps 1..12 with optional --fast")
+        tiny(args.steps, verbose=True, fast=args.fast)
         return
+    planned = args.planned if args.planned is not None else PILOT_SCHEDULE
+    if not 1 <= args.steps <= planned:
+        parser.error("Require 1 <= steps <= planned")
     root = Path("checkpoints/wisp")
     if root.exists() != args.resume:
         parser.error("Use --resume only with an existing checkpoint directory")
@@ -264,11 +272,11 @@ def main():
     manifest = json.loads((DATA / "manifest.json").read_text())
     if manifest["tokenizer"] != digest or manifest["sources"] != json.loads(json.dumps(SOURCES)):
         raise ValueError("Unexpected data or tokenizer")
-    run = dict(run_id="wisp", seed=5718, planned=25000, peak=3e-4, batch_size=64,
+    run = dict(run_id="wisp", seed=5718, planned=planned, fast=args.fast, peak=3e-4, batch_size=64,
                context=1024, microbatch=16, experts="eager", router_aux_loss_coef=0.1,
                tokenizer=digest, data=prefix_hash(manifest, 0))
     seed_all(run["seed"])
-    model = build_model(tokenizer=tok, experts="eager").cuda()
+    model = build_model(tokenizer=tok, experts="eager", fast=args.fast).cuda()
     model.config.router_aux_loss_coef = run["router_aux_loss_coef"]
     opt = optimizer_for(model)
     state = restore(root, model, opt, run) if args.resume else None
@@ -283,11 +291,14 @@ def main():
         metrics = train_step(model, opt, run, rows, step)
         health = router_health(metrics["shares"], streak)
         streak = health["unhealthy_steps"]
-        print(step, metrics["ce"], metrics["tokens_per_s"], health, flush=True)
+        print(f"step {step} tokens {metrics['tokens']} CE {metrics['ce']:.4f} "
+              f"LR {metrics['lr']:.6g} tokens/s {metrics['tokens_per_s']:.0f} "
+              f"peak reserved {metrics['peak_reserved']/2**30:.2f} GiB", health, flush=True)
         if streak >= 5 or (step == args.steps and streak):
             raise RuntimeError("Unhealthy routing")
         if step == args.steps:
-            print(validation(model, valid, 16, 64))
+            limit = None if args.full_validation else 64
+            print(validation(model, valid, run["microbatch"], limit))
             print(save_local(root, model, opt, run, step, cursor=cursor))
             return
     raise RuntimeError("No further data")

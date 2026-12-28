@@ -136,6 +136,24 @@ class PipelineTest(unittest.TestCase):
         self.assertAlmostEqual(learning_rate(1, 100), 1.5e-4)
         self.assertAlmostEqual(learning_rate(85, 100), 3e-4)
         self.assertAlmostEqual(learning_rate(100, 100), 3e-5)
+        self.assertAlmostEqual(learning_rate(1, 76294), 6e-7)
+        self.assertEqual(learning_rate(500, 76294), 3e-4)
+        self.assertEqual(learning_rate(64849, 76294), 3e-4)
+        self.assertLess(learning_rate(64850, 76294), 3e-4)
+        self.assertAlmostEqual(learning_rate(76294, 76294), 3e-5)
+
+    def test_validation_weights_and_limit(self):
+        import numpy as np
+        from model import build_model
+        from train import validation
+        model = build_model(tiny=True)
+        valid = {"a": np.ones((3, 17), dtype="<u2"), "b": np.full((2, 17), 7, dtype="<u2")}
+        full = validation(model, valid, 2)
+        short = validation(model, valid, 2, limit=1)
+        self.assertEqual(full["targets"], 5 * 16)
+        self.assertEqual(short["targets"], 2 * 16)
+        losses = full["by_source"]
+        self.assertAlmostEqual(full["ce"], (3 * losses["a"] + 2 * losses["b"]) / 5)
 
     def test_resume(self):
         from pathlib import Path
@@ -162,6 +180,14 @@ class PipelineTest(unittest.TestCase):
 
 
 class ExportTest(unittest.TestCase):
+    def test_expression_checks(self):
+        from python_eval import cases, score
+        self.assertEqual(len(set(cases())), 100)
+        self.assertEqual(score(" (x + 1)", "x+1"), (1, 1))
+        self.assertEqual(score("1 + x", "x+1"), (1, 0))
+        self.assertEqual(score("1 / 0", "x+1"), (1, 0))
+        self.assertEqual(score("x +", "x+1"), (0, 0))
+
     def test_inference_round_trip(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

@@ -2,7 +2,7 @@
 from transformers import MixtralConfig, MixtralForCausalLM
 
 
-def build_model(*, tiny=False, tokenizer=None, experts="eager"):
+def build_model(*, tiny=False, tokenizer=None, experts="eager", fast=False):
     pad, bos, eos = (0, 1, 2) if tokenizer is None else (
         tokenizer.pad_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id
     )
@@ -35,6 +35,9 @@ def build_model(*, tiny=False, tokenizer=None, experts="eager"):
     model = MixtralForCausalLM(config)
     if model.lm_head.weight is not model.model.embed_tokens.weight:
         raise ValueError("Embedding and LM head must share one parameter")
+    if fast:
+        from fast import enable
+        enable(model)
     return model
 
 

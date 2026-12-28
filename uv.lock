@@ -477,6 +477,7 @@ dependencies = [
     { name = "tokenizers" },
     { name = "torch" },
     { name = "transformers" },
+    { name = "triton", marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
 ]
 
 [package.metadata]
@@ -488,6 +489,7 @@ requires-dist = [
     { name = "tokenizers" },
     { name = "torch", specifier = ">=2.9,<3", index = "https://download.pytorch.org/whl/cu130" },
     { name = "transformers" },
+    { name = "triton", marker = "python_full_version < '3.15' and sys_platform == 'linux'", specifier = "==3.8.0" },
 ]
 
 [[package]]

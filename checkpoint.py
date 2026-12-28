@@ -24,7 +24,8 @@ def environment():
                           capture_output=True, text=True).stdout.strip()
     return {"commit": head or "uncommitted",
             "files": {f: sha256(Path(__file__).with_name(f)) for f in
-                      ("model.py", "train.py", "checkpoint.py", "prepare.py", "uv.lock")},
+                      ("model.py", "train.py", "fast.py", "swiglu.py", "checkpoint.py",
+                       "prepare.py", "uv.lock")},
             "python": platform.python_version(), "torch": str(torch.__version__),
             "cuda": torch.version.cuda, "numpy": np.__version__, "transformers": transformers.__version__}
 
