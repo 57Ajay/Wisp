@@ -189,6 +189,8 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(score("x +", "x+1"), (0, 0))
 
     def test_inference_round_trip(self):
+        import json
+        from generate import complete, load_model
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from tokenizers import Tokenizer, models, pre_tokenizers
@@ -211,3 +213,15 @@ class ExportTest(unittest.TestCase):
             torch.testing.assert_close(model.model.rotary_emb.inv_freq, freqs, rtol=0, atol=0)
             self.assertTrue(all(p.dtype == torch.bfloat16 for p in model.parameters()))
             self.assertTrue((dst / "checksums.json").exists())
+
+            loaded, tokenizer = load_model(dst, "cpu")
+            ref = json.loads((dst / "reference.json").read_text())
+            expected = ref["generated"][0][len(ref["ids"][0]):]
+            self.assertEqual(complete(loaded, tokenizer, "Water turns into vapor", 6),
+                             tok.decode(expected, skip_special_tokens=True))
+            with self.assertRaisesRegex(ValueError, "context"):
+                complete(loaded, tokenizer, "Water", loaded.config.max_position_embeddings)
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                complete(loaded, tokenizer, "", 6)
+            with self.assertRaisesRegex(ValueError, "positive"):
+                complete(loaded, tokenizer, "Water", 0)

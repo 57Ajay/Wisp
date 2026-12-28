@@ -69,7 +69,7 @@ def probes(model, tok):
 
 
 def main():
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from generate import load_model
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path, help="Local Wisp export from export.py")
@@ -77,12 +77,7 @@ def main():
     args = parser.parse_args()
     if not args.export.is_dir():
         parser.error("Expected a local export directory")
-    tok = AutoTokenizer.from_pretrained(args.export, local_files_only=True, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.export, local_files_only=True, trust_remote_code=False, use_safetensors=True,
-        dtype=torch.bfloat16 if args.device == "cuda" else torch.float32,
-        experts_implementation="eager", attn_implementation="sdpa",
-    ).to(args.device)
+    model, tok = load_model(args.export, args.device)
     result = probes(model, tok)
     print(f"Parsed {result['parsed']}/{result['total']} expressions. "
           f"Exact syntax-tree matches {result['matched']}/{result['total']}.")
