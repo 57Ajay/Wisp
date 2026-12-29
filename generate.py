@@ -5,11 +5,19 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
+def inference_dtype(device):
+    if device == "cpu":
+        return torch.float32
+    if torch.cuda.is_bf16_supported(including_emulation=False):
+        return torch.bfloat16
+    return torch.float16
+
+
 def load_model(source, device, revision=None):
     tok = AutoTokenizer.from_pretrained(source, revision=revision, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(
         source, revision=revision, trust_remote_code=False, use_safetensors=True,
-        dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+        dtype=inference_dtype(device),
         experts_implementation="eager", attn_implementation="sdpa",
     ).to(device).eval()
     return model, tok

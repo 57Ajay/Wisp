@@ -37,7 +37,7 @@ def rows(source):
     rng.shuffle(files)
     for i in files:
         path = f"datasets/{repo}@{revision}/{source}/train-{i:05d}-of-{count:05d}.parquet"
-        with fs.open(path, "rb", block_size=8 << 20) as f:
+        with fs.open(path, "rb", block_size=32 << 20) as f:
             parquet = pq.ParquetFile(f, pre_buffer=False)
             for batch in parquet.iter_batches(2048, columns=["text"], use_threads=False):
                 texts = batch.column(0).to_pylist()
@@ -68,13 +68,32 @@ def excluded(text):
     return None
 
 
-def documents(source, seen, stats):
-    for raw in rows(source):
-        reason = excluded(raw)
+def screen(raw):
+    reason = excluded(raw)
+    return reason, None if reason else document_id(raw)
+
+
+def screened_rows(source, pool):
+    if pool is None:
+        for raw in rows(source):
+            yield raw, screen(raw)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import batched
+    batches = batched(rows(source), 1024)
+    with ThreadPoolExecutor(1) as reader:
+        pending = reader.submit(next, batches, ())
+        while batch := pending.result():
+            pending = reader.submit(next, batches, ())
+            # Only the parent updates the shared deduplication set, in input order.
+            yield from zip(batch, pool.map(screen, batch, chunksize=16), strict=True)
+
+
+def documents(source, seen, stats, pool=None):
+    for raw, (reason, key) in screened_rows(source, pool):
         if reason:
             stats[reason] += 1
             continue
-        key = document_id(raw)
         if key in seen:
             stats["duplicate"] += 1
             continue
@@ -170,11 +189,11 @@ def windows(ids, length=1024):
         first = targets[-1]
 
 
-def source_windows(source, tok, seen, stats, validation, hashes):
+def source_windows(source, tok, seen, stats, validation, hashes, pool=None):
     from itertools import batched
 
     def token_ids():
-        selected = ((text, key) for text, key, held_out in documents(source, seen, stats)
+        selected = ((text, key) for text, key, held_out in documents(source, seen, stats, pool)
                     if held_out == validation)
         for batch in batched(selected, 64):
             encoded = tok.backend_tokenizer.encode_batch([x[0] for x in batch], add_special_tokens=False)
@@ -230,7 +249,7 @@ def write_blocks(name, order, streams):
             "targets": {s: 1024*n for s, n in Counter(order).items()}}
 
 
-def pack(shards):
+def pack(shards, pool=None):
     """Replay the prefix on extension, checking old hashes before appending."""
     tok, checksum = load_tokenizer()
     DATA.mkdir(mode=0o700, exist_ok=True)
@@ -239,7 +258,7 @@ def pack(shards):
     seen = set()
     for source in SOURCES:
         stats, hashes = Counter(), []
-        stream = source_windows(source, tok, seen, stats, True, hashes)
+        stream = source_windows(source, tok, seen, stats, True, hashes, pool)
         entry = write_blocks(f"val-{source}.bin", [source] * 977, {source: stream})
         stream.close()
         entry["hashes"] = hashes
@@ -248,7 +267,7 @@ def pack(shards):
 
     seen = set()
     counts = {s: Counter() for s in SOURCES}
-    streams = {s: source_windows(s, tok, seen, counts[s], False, []) for s in SOURCES}
+    streams = {s: source_windows(s, tok, seen, counts[s], False, [], pool) for s in SOURCES}
     prior = json.loads(manifest.read_text()) if manifest.exists() else None
     if prior:
         for field in ("tokenizer", "seed", "sources", "validation"):
@@ -274,10 +293,17 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--tokenizer", action="store_true")
     action.add_argument("--shards", type=int, help="total number of immutable 16.384M-target shards")
+    parser.add_argument("--parallel", action="store_true", help="Screen rows on eight CPU workers")
     args = parser.parse_args()
     if args.tokenizer:
         train_tokenizer()
     elif args.shards > 0:
-        pack(args.shards)
+        if args.parallel:
+            from concurrent.futures import ProcessPoolExecutor
+            from multiprocessing import get_context
+            with ProcessPoolExecutor(8, mp_context=get_context("spawn")) as pool:
+                pack(args.shards, pool)
+        else:
+            pack(args.shards)
     else:
         parser.error("--shards must be positive")

@@ -50,7 +50,7 @@ def probes(model, tok):
     model.eval()
     items = list(cases())
     records = []
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"):
+    with torch.autocast("cuda", dtype=model.dtype, enabled=model.device.type == "cuda"):
         for i in range(0, len(items), 20):
             group = items[i:i + 20]
             encoded = [tok.encode(p, add_special_tokens=False) for p, _ in group]

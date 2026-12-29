@@ -116,6 +116,29 @@ class PipelineTest(unittest.TestCase):
         self.assertNotEqual(mix_order(1), mix_order(2))
         self.assertEqual(sorted(Counter(mix_order(1)).values()), [1600, 4000, 10400])
 
+    def test_parallel_screening_preserves_order(self):
+        from collections import Counter
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from prepare import documents
+
+        raw = [f"Document {i} describes how water evaporates from a lake and "
+               "returns to the ground when rain falls from clouds." for i in range(1025)]
+        raw.extend(["", raw[0].upper(), raw[-1]])
+
+        def collect(pool):
+            counts = Counter()
+            with patch("prepare.rows", return_value=iter(raw)):
+                result = list(documents("test", set(), counts, pool))
+            return result, counts
+
+        expected = collect(None)
+        self.assertEqual(len(expected[0]), 1025)
+        self.assertEqual(expected[1]["length"], 1)
+        self.assertEqual(expected[1]["duplicate"], 2)
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(collect(pool), expected)
+
     def test_shift_loss_and_lr(self):
         from train import forward_loss, learning_rate, split_targets
         from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
@@ -180,6 +203,18 @@ class PipelineTest(unittest.TestCase):
 
 
 class ExportTest(unittest.TestCase):
+    def test_inference_dtype(self):
+        from unittest.mock import patch
+        from generate import inference_dtype
+
+        with patch("torch.cuda.is_bf16_supported", return_value=False) as supported:
+            self.assertEqual(inference_dtype("cpu"), torch.float32)
+            supported.assert_not_called()
+            self.assertEqual(inference_dtype("cuda"), torch.float16)
+            supported.assert_called_once_with(including_emulation=False)
+            supported.return_value = True
+            self.assertEqual(inference_dtype("cuda"), torch.bfloat16)
+
     def test_expression_checks(self):
         from python_eval import cases, score
         self.assertEqual(len(set(cases())), 100)
